@@ -141,7 +141,7 @@ fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
+    static FIXED: OnceLock<blake3::Hasher> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let limit = darner_shader::emit::loop_limit();
         if limit != darner_shader::emit::DEFAULT_LOOP_LIMIT {
@@ -225,10 +225,11 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(b"DARNER_HW_RT_LIFT=0\0");
             }
         }
-        bytes
+        let mut h = blake3::Hasher::new();
+        h.update(&bytes);
+        h
     });
-    let mut hash = blake3::Hasher::new();
-    hash.update(fixed);
+    let mut hash = fixed.clone();
     if let Some(knee) = darner_shader::emit::particle_knee() {
         hash.update(b"DARNER_PARTICLE_KNEE");
         hash.update(&knee.to_bits().to_le_bytes());
@@ -468,12 +469,11 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
     };
-    let key = CacheKey::new(&converter, &input);
+    let key = CacheKey::from_parts(&converter, &[&build[..], container]);
     let path = cache.path_for(&key);
     if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
         if !darner_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&darner_shader::emit::SLOT_SAMPLED) {
@@ -490,6 +490,7 @@ fn cached(
         }
     }
 
+    let input = [&build[..], container].concat();
     let published = cache.convert_and_store(&key, &converter, &input);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);

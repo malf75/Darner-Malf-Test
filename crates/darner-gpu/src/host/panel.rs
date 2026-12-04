@@ -1450,6 +1450,7 @@ impl Panel {
                     // No pipeline: solid from the next frame on.
                     // SAFETY: plain variable change, read by this thread.
                     unsafe { std::env::remove_var("DARNER_PANEL_SEE") };
+                    super::overlay::set_solid("");
                     self.changed = true;
                 }
             }

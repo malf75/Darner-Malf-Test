@@ -143,15 +143,27 @@ impl Lower<'_> {
 
     /// A lane leaves the program in `block` (its end, or the loop limit's
     /// exit): its half has one lane fewer. With all 32 gone, the other half
-    /// stops waiting for it.
-    pub(super) fn pair_leave(&mut self, block: usize) {
+    /// stops waiting for it. Aggregates the leaving active lanes across the
+    /// host wave and emits one guarded LDS atomic add instead of 32 contended
+    /// atomics to the same dword. Returns the block that should hold `Term::Ret`.
+    pub(super) fn pair_leave(&mut self, block: usize) -> usize {
         if self.pairs.is_none() || !self.pair_safe {
-            return;
+            return block;
         }
+        let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
+        let one = self.s.m.i32(1);
+        let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+        let count = self.s.op(block, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
+        let first = self.s.op(block, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        self.s.flags |= flags::WAVE_OPS;
         let (half, _) = self.pair_halves();
         let left = self.area_ptr(half);
-        let one = self.s.m.i32(1);
-        self.s.m.atomic(block, Rmw::Add, left, one);
+        let add_blk = self.s.m.new_block();
+        let done = self.s.m.new_block();
+        self.s.m.terminate(block, Term::CondBr(first, add_blk, done));
+        self.s.m.atomic(add_blk, Rmw::Add, left, count);
+        self.s.m.terminate(add_blk, Term::Br(done));
+        done
     }
 
     /// The other half has no lane in the program any more: read in `at`, the

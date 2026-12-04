@@ -47,30 +47,69 @@ pub(crate) enum Kind {
     Table,
 }
 
+/// Direct-indexed slots covering D3D12's 64-dword root signature limit.
+const INLINE_SLOTS: usize = 64;
+
 /// What one host list holds of the graphics root arguments set through
 /// here since its root signature was last set.
-#[derive(Default)]
 pub(crate) struct RootArgs {
-    /// Root constants by parameter: the dwords set from offset 0.
-    constants: Vec<(u32, Vec<u32>)>,
-    /// Root views and one-view tables by parameter: kind and GPU address
-    /// (or descriptor handle).
-    views: Vec<(u32, Kind, u64)>,
+    /// Inline O(1) lookup for parameters `< 64`: `(offset, len)` inside `values`.
+    const_slots: [Option<(u32, u32)>; INLINE_SLOTS],
+    /// Reusable backing storage for inline root constant slices (never freed on `clear`).
+    values: Vec<u32>,
+    /// Inline O(1) lookup for root views and one-view tables at parameters `< 64`.
+    view_slots: [Option<(Kind, u64)>; INLINE_SLOTS],
+    /// Fallback storage for parameters `>= 64` (never reached in D3D12 root signatures).
+    extra_constants: Vec<(u32, Vec<u32>)>,
+    extra_views: Vec<(u32, Kind, u64)>,
+}
+
+impl Default for RootArgs {
+    fn default() -> Self {
+        Self {
+            const_slots: [None; INLINE_SLOTS],
+            values: Vec::new(),
+            view_slots: [None; INLINE_SLOTS],
+            extra_constants: Vec::new(),
+            extra_views: Vec::new(),
+        }
+    }
 }
 
 impl RootArgs {
     /// Nothing is known any more (a root signature was set, or something
     /// else may have set arguments).
     pub(crate) fn clear(&mut self) {
-        self.constants.clear();
-        self.views.clear();
+        self.const_slots.fill(None);
+        self.values.clear();
+        self.view_slots.fill(None);
+        self.extra_constants.clear();
+        self.extra_views.clear();
     }
 
     /// Whether `values` must be set at `param` (from offset 0); noted as
     /// held if so.
     pub(crate) fn constants(&mut self, param: u32, values: &[u32]) -> bool {
         count(CONSTANTS_ASKED);
-        match self.constants.iter_mut().find(|(p, _)| *p == param) {
+        if let Some(slot) = self.const_slots.get_mut(param as usize) {
+            if let Some((off, len)) = *slot {
+                let start = off as usize;
+                let end = start + len as usize;
+                if &self.values[start..end] == values {
+                    count(CONSTANTS_LEFT_OUT);
+                    return false;
+                }
+                if len as usize == values.len() {
+                    self.values[start..end].copy_from_slice(values);
+                    return true;
+                }
+            }
+            let off = self.values.len() as u32;
+            self.values.extend_from_slice(values);
+            *slot = Some((off, values.len() as u32));
+            return true;
+        }
+        match self.extra_constants.iter_mut().find(|(p, _)| *p == param) {
             Some((_, held)) if held.as_slice() == values => {
                 count(CONSTANTS_LEFT_OUT);
                 false
@@ -81,7 +120,7 @@ impl RootArgs {
                 true
             }
             None => {
-                self.constants.push((param, values.to_vec()));
+                self.extra_constants.push((param, values.to_vec()));
                 true
             }
         }
@@ -91,7 +130,15 @@ impl RootArgs {
     /// noted as held if so.
     pub(crate) fn view(&mut self, param: u32, kind: Kind, value: u64) -> bool {
         count(VIEWS_ASKED);
-        match self.views.iter_mut().find(|(p, ..)| *p == param) {
+        if let Some(slot) = self.view_slots.get_mut(param as usize) {
+            if *slot == Some((kind, value)) {
+                count(VIEWS_LEFT_OUT);
+                return false;
+            }
+            *slot = Some((kind, value));
+            return true;
+        }
+        match self.extra_views.iter_mut().find(|(p, ..)| *p == param) {
             Some((_, k, v)) if *k == kind && *v == value => {
                 count(VIEWS_LEFT_OUT);
                 false
@@ -101,7 +148,7 @@ impl RootArgs {
                 true
             }
             None => {
-                self.views.push((param, kind, value));
+                self.extra_views.push((param, kind, value));
                 true
             }
         }

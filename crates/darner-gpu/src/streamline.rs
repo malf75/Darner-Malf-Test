@@ -2724,7 +2724,8 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     // minimum and maximum: where the optimal size is smaller than the scene but the range
     // holds it, the mode is offered at its maximum. `DARNER_DLSS_RANGE=0`: as before.
     // Decided here, not cached: the same output and mode see other render sizes.
-    let range = std::env::var_os("DARNER_DLSS_RANGE").is_none_or(|v| v != "0");
+    static RANGE: OnceLock<bool> = OnceLock::new();
+    let range = *RANGE.get_or_init(|| std::env::var_os("DARNER_DLSS_RANGE").is_none_or(|v| v != "0"));
     let render = camera.render;
     let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
         let [opt, min, max] = answered(calls, mode)?;
@@ -2949,6 +2950,9 @@ pub(crate) fn before_target_draw(
     pipeline: &crate::pipeline::host::HostPipeline,
     triangle: bool,
 ) {
+    if SHOWN.iter().all(|s| s.load(Relaxed) == 0) {
+        return;
+    }
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) {

@@ -2841,7 +2841,13 @@ impl<'a> Lower<'a> {
         {
             self.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
-        super::mesh_link::apply(&mut self.s);
+        // On Wave32 hosts (e.g. NVIDIA RTX), any Wave64 lowering is immediately
+        // rejected by `emit_once` / `widen`, so skip bitcode optimisation,
+        // serialisation, PSV0 and MD5 hashing on discarded retry attempts.
+        let skip_finish = !cfg!(test) && wave_size == Some(64) && host_max_wave() == 32;
+        if !skip_finish {
+            super::mesh_link::apply(&mut self.s);
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2868,7 +2874,7 @@ impl<'a> Lower<'a> {
             selects: self.s.m.select_count(),
             #[cfg(test)]
             loop_caps: self.loop_caps,
-            dxil: self.s.finish(),
+            dxil: if skip_finish { Vec::new() } else { self.s.finish() },
             user_data,
             samplers: self.samplers,
             tlas_srvs,
@@ -14753,7 +14759,7 @@ impl<'a> Lower<'a> {
                 }
                 // (a lane leaving takes its half's count of lanes in the program down)
                 let here = self.cur;
-                self.pair_leave(here);
+                self.cur = self.pair_leave(here);
                 Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
@@ -14970,8 +14976,8 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.pair_leave(a);
-        self.s.m.terminate(a, Term::Ret);
+        let end = self.pair_leave(a);
+        self.s.m.terminate(end, Term::Ret);
         self.abort = Some(a);
         a
     }

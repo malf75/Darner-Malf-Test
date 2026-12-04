@@ -16,11 +16,19 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Computes the same key as [`CacheKey::new`] over the concatenation of
+    /// `parts`, without allocating a concatenated buffer.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -78,6 +86,7 @@ impl Drop for Flight {
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    canonical_root: PathBuf,
 }
 
 impl Cache {
@@ -86,8 +95,9 @@ impl Cache {
         let root = root.into();
         darner_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         let _ = File::create_new(root.join(TOUCHED_SINCE));
-        Ok(Cache { root })
+        Ok(Cache { root, canonical_root })
     }
 
     /// Marks an entry read without [`Cache::get_or_convert`] used, for
@@ -117,7 +127,8 @@ impl Cache {
         // Hash-identical misses in the same cache share one conversion.
         // Canonicalize the existing root so independent Cache instances and
         // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
+        let gate_path = self
+            .canonical_root
             .join(path.strip_prefix(&self.root).expect("cache key is under root"));
         let flight = Flight::acquire(&gate_path);
         let _guard = flight.lock();

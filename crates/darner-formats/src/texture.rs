@@ -205,6 +205,8 @@ pub struct Layout {
     pattern: &'static SwizzlePattern,
     /// The XOR mode's address bits, set by [`Layout::configure_xor`].
     xor: Option<&'static XorPattern>,
+    /// Precomputed per-axis XOR lookup tables for `xor` (`shared_xor_axes`).
+    xor_axes: Option<&'static XorAxes>,
 }
 
 /// GFX10.3 pipe and packer configurations of the two Series consoles:
@@ -499,6 +501,7 @@ fn xor_coordinate(
 
 /// `xor_offset` split by axis: each coordinate bit flips a fixed set of
 /// address bits, so an axis's part is the XOR of its set bits' columns.
+#[derive(Debug, PartialEq, Eq)]
 struct XorAxes {
     /// Per axis and coordinate bit, the address bits it flips.
     columns: [[u64; 16]; 3],
@@ -544,6 +547,21 @@ impl XorAxes {
     fn x(&self, x: u32) -> u64 {
         self.x_lo[(x & 255) as usize] ^ self.x_hi[((x >> 8) & 255) as usize]
     }
+}
+
+/// Shared [`XorAxes`] tables per `(console, family, element_log2, block_log2)`
+/// so `detile`/`tile` never rebuilds the 4 KiB lookup tables per call.
+fn shared_xor_axes(
+    console: usize,
+    family: usize,
+    element_log2: usize,
+    block_log2: u32,
+) -> &'static XorAxes {
+    static AXES: [[[[OnceLock<XorAxes>; 2]; 5]; 12]; 2] =
+        [const { [const { [const { [const { OnceLock::new() }; 2] }; 5] }; 12] }; 2];
+    let block_index = usize::from(block_log2 == 16);
+    AXES[console][family][element_log2][block_index]
+        .get_or_init(|| XorAxes::new(&XOR_PATTERNS[console][family][element_log2], block_log2))
 }
 
 type SwizzlePattern = [Vec<u32>; 3];
@@ -710,6 +728,7 @@ impl Layout {
             mips,
             pattern: &EMPTY_PATTERN,
             xor: None,
+            xor_axes: None,
         }
     }
 
@@ -893,6 +912,7 @@ impl Layout {
             mips,
             pattern,
             xor: None,
+            xor_axes: None,
         }
     }
 
@@ -908,12 +928,16 @@ impl Layout {
         let Some(family) = xor_family(d.swizzle, self.thick) else {
             return;
         };
+        let Some(block_log2) = d.swizzle.block_log2().filter(|&b| b == 12 || b == 16) else {
+            return;
+        };
         let console = match config {
             PipeConfig::Pipes8Packers4 => 0,
             PipeConfig::Pipes32Packers8 => 1,
         };
         let element_log2 = d.element_bytes.trailing_zeros() as usize;
         self.xor = Some(&XOR_PATTERNS[console][family][element_log2]);
+        self.xor_axes = Some(shared_xor_axes(console, family, element_log2, block_log2));
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
@@ -1240,14 +1264,18 @@ impl Layout {
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
-        if let Some(pattern) = self.xor {
-            self.walk_xor::<DETILE>(pattern, src, dst, m, first, row_pitch, depth_pitch);
+        if let (Some(pattern), Some(axis)) = (self.xor, self.xor_axes) {
+            self.walk_xor::<DETILE>(pattern, axis, src, dst, m, first, row_pitch, depth_pitch);
             return Ok(());
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // The row and depth contribute one common base to every column, so
         // the same contiguous runs repeat on every row, including mip tails.
-        let mut runs = Vec::new();
+        let mut runs = if linear {
+            Vec::new()
+        } else {
+            Vec::with_capacity((m.width as usize).min(256))
+        };
         if !linear {
             let mut first_linear = 0;
             let mut first_tiled = self.column(m, 0) as usize;
@@ -1304,6 +1332,7 @@ impl Layout {
     fn walk_xor<const DETILE: bool>(
         &self,
         pattern: &XorPattern,
+        axis: &XorAxes,
         src: &[u8],
         dst: &mut [u8],
         m: &Mip,
@@ -1332,8 +1361,7 @@ impl Layout {
         let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
         // An address bit is the parity of masked x, y and z bits, so the
         // offset is the XOR of one part per axis (`xor_offset`): y's once a
-        // row, z's once a slice, x's from two 256-entry tables.
-        let axis = XorAxes::new(pattern, bits as u32);
+        // row, z's once a slice, x's from two precomputed 256-entry tables.
         let [bw, bh, _] = self.block;
         let log2 = bits as u32;
         let columns = u64::from(m.pitch / bw);
@@ -1361,12 +1389,13 @@ impl Layout {
                     let tiled = row_base + (u64::from(tx >> bw_log2) << log2) + (axis.x(tx) ^ oyz);
                     let at = linear_row + x as usize * n;
                     let bytes = len as usize * n;
-                    // Nearly every run of these modes is 16 bytes: a fixed
-                    // copy instead of a call sized at run time.
-                    if bytes == 16 {
-                        copy_fixed::<16, DETILE>(src, dst, tiled as usize, at);
-                    } else {
-                        copy_run::<DETILE>(src, dst, tiled as usize, at, bytes);
+                    // Specialise the common fixed run sizes (16 B for BC/16B,
+                    // 8 B for 4B runs of 2 in SW_64KB_R_X/Z_X, 4 B single elements).
+                    match bytes {
+                        16 => copy_fixed::<16, DETILE>(src, dst, tiled as usize, at),
+                        8 => copy_fixed::<8, DETILE>(src, dst, tiled as usize, at),
+                        4 => copy_fixed::<4, DETILE>(src, dst, tiled as usize, at),
+                        _ => copy_run::<DETILE>(src, dst, tiled as usize, at, bytes),
                     }
                     x += len;
                 }

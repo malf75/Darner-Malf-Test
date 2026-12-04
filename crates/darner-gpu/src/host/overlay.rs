@@ -139,11 +139,37 @@ impl Pass {
     }
 }
 
+const SOLID_UNSET: u32 = u32::MAX;
+const SOLID_NONE: u32 = u32::MAX - 1;
+static SOLID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SOLID_UNSET);
+
+fn parse_solid(raw: Option<&str>) -> u32 {
+    let Some(see) = raw.and_then(|s| s.trim().parse::<f32>().ok()) else {
+        return SOLID_NONE;
+    };
+    if see > 0.0 {
+        (1.0 - see.clamp(0.0, 100.0) / 100.0).to_bits()
+    } else {
+        SOLID_NONE
+    }
+}
+
+/// Updates the cached `DARNER_PANEL_SEE` value after a live menu change or fallback.
+pub(super) fn set_solid(value: &str) {
+    let encoded = if value.is_empty() { SOLID_NONE } else { parse_solid(Some(value)) };
+    SOLID.store(encoded, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How much of the box's background is solid (0 to 1) for `DARNER_PANEL_SEE`
 /// (percent seen through), or none for a solid box.
 pub(super) fn solid() -> Option<f32> {
-    let see: f32 = std::env::var("DARNER_PANEL_SEE").ok()?.trim().parse().ok()?;
-    (see > 0.0).then(|| 1.0 - see.clamp(0.0, 100.0) / 100.0)
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut bits = SOLID.load(Relaxed);
+    if bits == SOLID_UNSET {
+        bits = parse_solid(std::env::var("DARNER_PANEL_SEE").ok().as_deref());
+        SOLID.store(bits, Relaxed);
+    }
+    (bits != SOLID_NONE).then(|| f32::from_bits(bits))
 }
 
 /// Whether the back buffer's format can take the draw (its values are what

@@ -233,8 +233,14 @@ pub(in crate::emit) fn loop_branches(p: &Program, st: &Structured) -> HashSet<us
 /// Whether accesses outside a program's own shared memory are done as the console does them
 /// (reads give 0, writes are dropped; `DARNER_LDS_BOUNDS=0`: taken as inside, as before).
 pub(super) fn lds_bounds() -> bool {
-    !std::env::var("DARNER_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
-        && !lds_bounds_exempt()
+    #[cfg(not(test))]
+    let enabled = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| !std::env::var("DARNER_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0"))
+    };
+    #[cfg(test)]
+    let enabled = !std::env::var("DARNER_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0");
+    enabled && !lds_bounds_exempt()
 }
 
 /// Mesh programs take every LDS dword as inside with `DARNER_LDS_MESH_FREE=1`. The console gives

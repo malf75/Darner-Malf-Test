@@ -1,2 +1,9 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Xbox Series titles already require AVX2 (`apps/darner/src/run.rs`), matching
+# x86-64-v3 (AVX2, FMA, BMI1/2, F16C, POPCNT, LZCNT). Compiling host code for
+# x86-64-v3 unlocks hardware bit-count/scan instructions and AVX2/FMA
+# auto-vectorisation across darner-gpu, darner-shader, darner-formats, and HLE.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

@@ -3719,6 +3719,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
             .map(|mb| mb.min(8192) << 20)
     });
     let most = requested.unwrap_or(match memory {
+        Some([budget, ..]) if budget <= (6u64 << 30) => 1536 << 20,
         Some([budget, ..]) if budget <= (8u64 << 30) => 2560 << 20,
         _ => 3072 << 20,
     });
@@ -3751,7 +3752,7 @@ pub(crate) fn targets_room_kept(memory: Option<[u64; 4]>) -> u64 {
     if *FLAT.get_or_init(|| std::env::var_os("DARNER_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
         return targets_kept(most, targets, now.saturating_sub(since), settle);
     }
-    targets_kept_from_peak(most, targets, peak)
+    targets_kept_from_peak_settled(most, targets, peak, now.saturating_sub(since), settle)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -3811,6 +3812,34 @@ fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
     /// Room for targets to grow into while they are still being made.
     const LEAST: u64 = 256 << 20;
     peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+}
+
+/// [`targets_kept_from_peak`] with settlement: once the world's targets have
+/// reached a real set (at least 256 MiB, within 64 MiB of their peak) and have
+/// not grown by 64 MiB for `settle` ms (`still_ms`; `settle` 0: never given
+/// up), the unused headroom above `targets` returns to the texture queue.
+/// On 4-8 GB cards (e.g. RTX 3050 6 GB) this prevents 200-700 MiB of VRAM
+/// from staying permanently stranded after the scene's targets have levelled
+/// off, while keeping full headroom during scene transitions when `targets`
+/// drops below `peak`.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak_settled(
+    most: u64,
+    targets: u64,
+    peak: u64,
+    still_ms: u64,
+    settle: u64,
+) -> u64 {
+    const LEAST: u64 = 256 << 20;
+    const STEP: u64 = 64 << 20;
+    if settle > 0
+        && targets >= LEAST
+        && targets >= peak.saturating_sub(STEP)
+        && still_ms >= settle
+    {
+        return 0;
+    }
+    targets_kept_from_peak(most, targets, peak)
 }
 
 /// What [`room`] weighs now, in MB, for the log: the card's budget, its
@@ -10862,6 +10891,25 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
         // Nothing made yet: at least 256 MiB.
         assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
+    }
+
+    /// Peak-sized target reserve is released once the world's targets settle,
+    /// freeing hundreds of MiB for textures on 4-8 GB cards, while keeping
+    /// room during transitions or when `settle` is disabled.
+    #[test]
+    fn room_for_targets_from_peak_is_given_up_once_settled() {
+        const MIB: u64 = 1 << 20;
+        let most = 1536 * MIB;
+        // Still growing: keeps peak * 1.5 - targets (capped at `most`).
+        assert_eq!(targets_kept_from_peak_settled(most, 1000 * MIB, 1000 * MIB, 5_000, 20_000), 500 * MIB);
+        // Settled near peak: unused headroom returns to textures.
+        assert_eq!(targets_kept_from_peak_settled(most, 1000 * MIB, 1000 * MIB, 20_000, 20_000), 0);
+        // Scene released its targets during a transition: peak still reserves room.
+        assert_eq!(targets_kept_from_peak_settled(most, 0, 1000 * MIB, 60_000, 20_000), 1500 * MIB);
+        // Before a real set of targets exists (< 256 MiB): never released.
+        assert_eq!(targets_kept_from_peak_settled(most, 128 * MIB, 128 * MIB, 60_000, 20_000), 128 * MIB);
+        // `DARNER_CARD_ROOM_FOR_TARGETS_SETTLE_MS=0`: never released.
+        assert_eq!(targets_kept_from_peak_settled(most, 1000 * MIB, 1000 * MIB, 60_000, 0), 500 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

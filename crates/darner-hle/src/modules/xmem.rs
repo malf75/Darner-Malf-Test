@@ -1004,6 +1004,9 @@ const PAGE_SIZE_2MB: u64 = 2;
 /// back to the heap.
 static VIRTUAL_BLOCKS: LazyLock<Mutex<std::collections::HashSet<usize>>> =
     LazyLock::new(Default::default);
+/// Count of live entries in [`VIRTUAL_BLOCKS`], enabling a lock-free fast path
+/// in [`XMemFreeDefault`] for ordinary heap frees.
+static VIRTUAL_BLOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn virtual_blocks() -> MutexGuard<'static, std::collections::HashSet<usize>> {
     VIRTUAL_BLOCKS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1045,7 +1048,11 @@ fn virtual_alloc(size: usize, attributes: u64) -> *mut c_void {
     let size = size.max(1);
     let at = XMemVirtualAlloc(std::ptr::null_mut(), size, kind, flags, PAGE_READWRITE);
     if !at.is_null() {
-        virtual_blocks().insert(at as usize);
+        debug_assert_eq!(at as usize & 0xFFFF, 0);
+        let mut blocks = virtual_blocks();
+        if blocks.insert(at as usize) {
+            VIRTUAL_BLOCK_COUNT.fetch_add(1, Ordering::Release);
+        }
     }
     at
 }
@@ -1097,10 +1104,23 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, _attributes: u64) {
     if address.is_null() {
         return;
     }
-    if virtual_blocks().remove(&(address as usize)) {
-        // What the GPU side noted of it goes first, as for the title's own.
-        title_virtual_free(address, 0, MEM_RELEASE);
-        return;
+    let addr = address as usize;
+    // Reservations from `XMemVirtualAlloc` are always 64 KiB aligned; skip
+    // locking `VIRTUAL_BLOCKS` on ordinary unaligned heap frees or when none live.
+    if addr & 0xFFFF == 0 && VIRTUAL_BLOCK_COUNT.load(Ordering::Acquire) > 0 {
+        let removed = {
+            let mut blocks = virtual_blocks();
+            let removed = blocks.remove(&addr);
+            if removed {
+                VIRTUAL_BLOCK_COUNT.fetch_sub(1, Ordering::Release);
+            }
+            removed
+        };
+        if removed {
+            // What the GPU side noted of it goes first, as for the title's own.
+            title_virtual_free(address, 0, MEM_RELEASE);
+            return;
+        }
     }
     // SAFETY: the address came from `XMemAllocDefault`'s heap path: a
     // header-prefixed block.

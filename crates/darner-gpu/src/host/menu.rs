@@ -3009,6 +3009,7 @@ impl Menu {
                 hud_bottom().store(hud_side_bottom(value), Ordering::Relaxed);
             }
             "DARNER_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            "DARNER_PANEL_SEE" => super::overlay::set_solid(value),
             "DARNER_ADVISOR" => super::panel::advisor_shown().store(value == "1", Ordering::Relaxed),
             "DARNER_KEY_STICK_MENU" => crate::set_key_stick_menu(value),
             SHARPEN => crate::sharpen::set(value),
@@ -3887,6 +3888,7 @@ impl Menu {
                 // No pipeline: fall back to solid from the next frame on.
                 // SAFETY: plain variable change, read by this thread.
                 unsafe { std::env::remove_var("DARNER_PANEL_SEE") };
+                super::overlay::set_solid("");
                 self.changed = true;
             }
             return;

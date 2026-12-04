@@ -1061,19 +1061,34 @@ fn emit_strict(
             };
             Some((p, st, io, res))
         };
-        let forms = [
-            ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
-            ("without skips", form("without skips", ir::without_skips(p, false))),
+        let mut forms = [
+            ("without early-outs", None),
+            ("without skips", None),
         ];
-        for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
+        for idx in 0..2 {
+            let candidate = if idx == 0 {
+                ir::without_early_outs(p)
+            } else {
+                ir::without_skips(p, false)
+            };
+            forms[idx].1 = form(forms[idx].0, candidate);
+            if let Some((p, st, io, res)) = &forms[idx].1 {
                 let again = emit_program(c, native, p, st, io, res);
-                report(name, &again);
+                report(forms[idx].0, &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
                 }
             }
         }
+        let deep_on = std::env::var_os("DARNER_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let make_deep = || {
+            if deep_on {
+                form("without skips, scalars followed", ir::without_skips(p, true))
+            } else {
+                None
+            }
+        };
+        let mut deep_cache = None;
         // Off unless asked for (`DARNER_WAVE_WIDE=1`), for a console wave run as two host
         // waves: this form puts group barriers inside branches and loops, and runs 121-124
         // lost the card in a submission of two programs that had just moved to it
@@ -1166,10 +1181,9 @@ fn emit_strict(
                 // a program it does not take goes on as without it.
                 let several = matches!(native.io, crate::native::StageIo::Cs(cs)
                     if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
-                let deep_on = std::env::var_os("DARNER_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if several && deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let deep = if several { deep_cache.get_or_insert_with(&make_deep).as_ref() } else { None };
                 let bases = [
-                    deep.as_ref().map(|f| &f.0),
+                    deep.map(|f| &f.0),
                     forms[1].1.as_ref().map(|f| &f.0),
                     forms[0].1.as_ref().map(|f| &f.0),
                     Some(p),
@@ -1204,9 +1218,8 @@ fn emit_strict(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`DARNER_WAVE_DEEP_SKIPS=0` and `DARNER_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("DARNER_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                let deep = deep_cache.get_or_insert_with(&make_deep).as_ref();
+                if let Some((p, st, io, res)) = deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -1229,7 +1242,7 @@ fn emit_strict(
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop || defrag || safe_single_wave {
                     let bases = [
-                        deep.as_ref().map(|f| &f.0),
+                        deep.map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
@@ -1309,10 +1322,9 @@ fn emit_strict(
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
         let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
         if several && !wide_on && !wide_off && !skipped && lower::pair::pair_allowed() {
-            let deep_on = std::env::var_os("DARNER_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let deep = deep_cache.get_or_insert_with(&make_deep).as_ref();
             let bases = [
-                deep.as_ref().map(|f| &f.0),
+                deep.map(|f| &f.0),
                 forms[1].1.as_ref().map(|f| &f.0),
                 forms[0].1.as_ref().map(|f| &f.0),
                 Some(p),
@@ -1897,10 +1909,10 @@ fn widen(
         }
         idx
     });
+    let io = io::raise(p, native)?;
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = if pairs {

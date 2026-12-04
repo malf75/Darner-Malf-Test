@@ -2484,7 +2484,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = Scratch::zeroed(request.intermediate_size as usize);
+        let mut packed = Scratch::sized(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
@@ -2602,7 +2602,7 @@ fn read_source(request: &Request) -> Result<Held, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Held::Borrowed(bytes));
     }
-    let mut bytes = Scratch::zeroed(size);
+    let mut bytes = Scratch::sized(size);
     read_into_owned(request, &mut bytes.bytes)?;
     Ok(Held::Scratch(bytes))
 }
@@ -2713,8 +2713,19 @@ fn buffers_on() -> bool {
 }
 
 impl Scratch {
-    /// `len` zero bytes.
+    /// `len` zero bytes (re-zeros reused spare buffers).
+    #[cfg(test)]
     fn zeroed(len: usize) -> Scratch {
+        Self::take(len, true)
+    }
+
+    /// `len` initialized bytes for callers that overwrite the returned prefix
+    /// (avoids re-zeroing up to 32 MiB on every reused worker spare buffer).
+    fn sized(len: usize) -> Scratch {
+        Self::take(len, false)
+    }
+
+    fn take(len: usize, zero: bool) -> Scratch {
         if !buffers_on() || len > SPARE_MAX {
             return Scratch { bytes: vec![0; len], keep: false };
         }
@@ -2727,7 +2738,9 @@ impl Scratch {
             scratch_left(&KEPT, bytes.capacity() as u64);
         }
         let mut bytes = if let Some(mut bytes) = spare {
-            bytes.clear();
+            if zero {
+                bytes.clear();
+            }
             bytes
         } else {
             // Room for the next larger request too.
@@ -2935,7 +2948,7 @@ fn into_pages(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = Scratch::zeroed(len);
+    let mut data = Scratch::sized(len);
     let n = fill(&mut data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little

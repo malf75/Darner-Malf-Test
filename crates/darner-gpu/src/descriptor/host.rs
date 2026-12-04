@@ -6211,11 +6211,12 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            let views_start = views.start;
+            let views_step = views.step;
             let emit = |made: &ListView,
-                        views: &ListViews,
                         batch: &mut Option<&mut CopyBatch>|
              -> (Listed, Option<CachedBufCopy>) {
-                let src_main = views.slot(made.at);
+                let src_main = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + made.at as usize * views_step };
                 if let Some(b) = batch.as_deref_mut() {
                     #[cfg(feature = "diagnostics")]
                     if let Some(written) = self.written.get(index as usize) {
@@ -6227,7 +6228,7 @@ impl HostHeap {
                     self.copy_from(index, src_main);
                 }
                 if made.twin && twins {
-                    let src_twin = views.slot(made.at + 1);
+                    let src_twin = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + (made.at + 1) as usize * views_step };
                     if let Some(b) = batch.as_deref_mut() {
                         #[cfg(feature = "diagnostics")]
                         if let Some(written) = self.written.get((self.raw + index) as usize) {
@@ -6261,8 +6262,6 @@ impl HostHeap {
                 (listed, buf_copy)
             };
             if fast {
-                let views_start = views.start;
-                let views_step = views.step;
                 if let Some(made) = views.made.get_mut(&words) {
                     if !made.listed.texture && made.shadow_gen != shadow_gen {
                         use windows::core::Interface;
@@ -6303,11 +6302,10 @@ impl HostHeap {
                             made.shadow_gen = shadow_gen;
                         }
                     }
-                    let made_ref = views.made.get(&words)?;
-                    return Some(emit(made_ref, views, &mut batch));
+                    return Some(emit(made, &mut batch));
                 }
             } else if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views, &mut batch));
+                return Some(emit(made, &mut batch));
             }
             let view = super::view_at(words[1], words[2])?;
             let at = 2 * views.made.len() as u32;
@@ -6338,7 +6336,7 @@ impl HostHeap {
                 ready_recording: recording,
             };
             let entry = ListView { view, at, twin, stride_word, kept, listed, shadow_gen, buf_copy };
-            let result = emit(&entry, views, &mut batch);
+            let result = emit(&entry, &mut batch);
             views.made.insert(words, entry);
             Some(result)
         })

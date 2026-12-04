@@ -138,25 +138,54 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
-    /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
-    idom: Vec<usize>,
+    /// DFS Euler entry/exit timestamps on the dominator tree (`0` if unreachable)
+    /// for O(1) dominance queries.
+    tin: Vec<u32>,
+    tout: Vec<u32>,
 }
 
-/// Whether block `a` dominates block `b` in the dominator tree `idom`.
-fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
-    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
-        return false;
+impl Tree {
+    /// Whether block `a` dominates block `b` in O(1) via Euler intervals.
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        a < self.tin.len()
+            && b < self.tin.len()
+            && self.tin[a] != 0
+            && self.tin[b] != 0
+            && self.tin[a] <= self.tin[b]
+            && self.tout[b] <= self.tout[a]
     }
-    let mut cur = b;
-    loop {
-        if cur == a {
-            return true;
-        }
-        if cur == 0 {
-            return false;
-        }
-        cur = idom[cur];
+
+    /// Recomputes Euler intervals after the dominator tree changes (e.g. preheader split).
+    fn refresh_euler(&mut self) {
+        let (tin, tout) = compute_euler(self.children.len(), &self.children);
+        self.tin = tin;
+        self.tout = tout;
     }
+}
+
+fn compute_euler(n: usize, children: &[Vec<usize>]) -> (Vec<u32>, Vec<u32>) {
+    let mut tin = vec![0u32; n];
+    let mut tout = vec![0u32; n];
+    if n == 0 {
+        return (tin, tout);
+    }
+    let mut timer = 0u32;
+    let mut stack = vec![(0usize, 0usize)];
+    while let Some(top) = stack.last_mut() {
+        let (b, k) = *top;
+        if k == 0 {
+            timer += 1;
+            tin[b] = timer;
+        }
+        if let Some(&c) = children[b].get(k) {
+            top.1 += 1;
+            stack.push((c, 0));
+        } else {
+            tout[b] = timer;
+            stack.pop();
+        }
+    }
+    (tin, tout)
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -594,11 +623,13 @@ impl Module {
         for &b in &order[1..] {
             children[idom[b]].push(b);
         }
+        let (tin, tout) = compute_euler(n, &children);
         Tree {
             order,
             children,
             preds,
-            idom,
+            tin,
+            tout,
         }
     }
 
@@ -1663,7 +1694,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.tags.get(&i) == Some(&Tag::ViewMetadata) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -2446,7 +2483,8 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
-                if effects[*f as usize] != Effect::Pure {
+                let view_meta = self.tags.get(&i) == Some(&Tag::ViewMetadata);
+                if !view_meta && effects[*f as usize] != Effect::Pure {
                     return false;
                 }
                 if guaranteed {
@@ -2454,6 +2492,11 @@ impl Module {
                 }
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                // CPU-published stride metadata (`SLOT_STRIDES`/`SLOT_TABLE_STRIDES`)
+                // is read from a clamped root SRV and is invariant across the shader.
+                if view_meta && name.starts_with("rawBufferLoad") {
+                    return true;
+                }
                 if Self::is_speculatable_pure_call(name) {
                     return true;
                 }
@@ -2481,14 +2524,14 @@ impl Module {
         i: u32,
         in_loop: &[bool],
         def_block: &[usize],
-        idom: &[usize],
+        tree: &Tree,
         dom_target: usize,
     ) -> bool {
         let mut ok = true;
         for_each_operand(&self.insts[i as usize].op, |v| {
             if let V::Inst(op) = v {
                 let b = def_block[op as usize];
-                if b == usize::MAX || in_loop[b] || !dominates(idom, b, dom_target) {
+                if b == usize::MAX || in_loop[b] || !tree.dominates(b, dom_target) {
                     ok = false;
                 }
             }
@@ -2527,8 +2570,6 @@ impl Module {
                 }
             }
         }
-        tree.idom.push(entry_pred);
-        tree.idom[header] = ph;
         tree.preds.push(vec![entry_pred]);
         for p in &mut tree.preds[header] {
             if *p == entry_pred {
@@ -2551,6 +2592,7 @@ impl Module {
                 lp.size += 1;
             }
         }
+        tree.refresh_euler();
         ph
     }
 
@@ -2566,7 +2608,7 @@ impl Module {
         let mut latches_by_header: HashMap<usize, Vec<usize>> = HashMap::new();
         for &b in &tree.order {
             for &s in successors(self.blocks[b].term).iter() {
-                if dominates(&tree.idom, s, b) {
+                if tree.dominates(s, b) {
                     latches_by_header.entry(s).or_default().push(b);
                 }
             }
@@ -2692,7 +2734,7 @@ impl Module {
                                 i,
                                 &loops[idx].in_loop,
                                 &def_block,
-                                &tree.idom,
+                                &tree,
                                 dom_target,
                             )
                         {
@@ -2821,11 +2863,11 @@ impl Module {
                 self
             }
 
-            fn filter_dom(self, def_block: &[usize], idom: &[usize], b: usize) -> Self {
+            fn filter_dom(self, def_block: &[usize], tree: &Tree, b: usize) -> Self {
                 let mut out = Self::EMPTY;
                 for &id in &self.items[..self.len as usize] {
                     let gb = def_block[id as usize];
-                    if gb != usize::MAX && gb != b && dominates(idom, gb, b) {
+                    if gb != usize::MAX && gb != b && tree.dominates(gb, b) {
                         out.items[out.len as usize] = id;
                         out.len += 1;
                     }
@@ -3098,7 +3140,7 @@ impl Module {
                     let pb = def_block[i as usize];
                     let prop = match d {
                         Demand::UnderTrue(s) => {
-                            let dom = s.filter_dom(&def_block, &tree.idom, pb);
+                            let dom = s.filter_dom(&def_block, &tree, pb);
                             if dom.len > 0 {
                                 Demand::UnderTrue(dom)
                             } else {
@@ -3107,7 +3149,7 @@ impl Module {
                         }
                         Demand::UnderFalse(gf) => {
                             let gb = def_block[gf as usize];
-                            if gb != usize::MAX && gb != pb && dominates(&tree.idom, gb, pb) {
+                            if gb != usize::MAX && gb != pb && tree.dominates(gb, pb) {
                                 Demand::UnderFalse(gf)
                             } else {
                                 Demand::Any
@@ -3162,7 +3204,7 @@ impl Module {
                 let p = self.blocks[b].phis[n];
                 let pd = match demand[p as usize] {
                     Demand::UnderTrue(s) => {
-                        let dom = s.filter_dom(&def_block, &tree.idom, b);
+                        let dom = s.filter_dom(&def_block, &tree, b);
                         if dom.len > 0 {
                             Demand::UnderTrue(dom)
                         } else {
@@ -3171,7 +3213,7 @@ impl Module {
                     }
                     Demand::UnderFalse(gf) => {
                         let gb = def_block[gf as usize];
-                        if gb != usize::MAX && gb != b && dominates(&tree.idom, gb, b) {
+                        if gb != usize::MAX && gb != b && tree.dominates(gb, b) {
                             Demand::UnderFalse(gf)
                         } else {
                             continue;

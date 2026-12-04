@@ -310,7 +310,12 @@ pub(crate) fn buffer_not_resident() -> D3D12_HEAP_FLAGS {
 }
 
 pub(crate) fn buffer_resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if wait_resident_buffers() { resident(device, object) } else { Ok(()) }
+    if wait_resident_buffers() {
+        resident(device, object)
+    } else {
+        prioritise(device, object);
+        Ok(())
+    }
 }
 
 pub(crate) fn buffer_mapped(device: &ID3D12Device) -> windows::core::Result<()> {
@@ -573,12 +578,36 @@ pub(crate) fn with_copy_queue_sync(
 /// A hint only: nothing reads or writes differently, and a card under its
 /// budget pages nothing.
 fn residency_priority_on() -> bool {
-    let on = crate::asked_for!("DARNER_RESIDENCY_PRIORITY");
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let env = std::env::var("DARNER_RESIDENCY_PRIORITY").ok();
+        let own_vram = ADAPTER_OWN_VRAM.load(Ordering::Relaxed);
+        let total_ram = crate::residency::memory_status().map_or(0, |s| s.ullTotalPhys);
+        residency_priority_auto(env.as_deref(), own_vram, total_ram)
+    });
     static SAID: std::sync::Once = std::sync::Once::new();
     if on {
-        SAID.call_once(|| tracing::info!("DARNER_RESIDENCY_PRIORITY=1: render targets, depth and memory shaders write get a high residency priority"));
+        SAID.call_once(|| tracing::info!("DARNER_RESIDENCY_PRIORITY active (DARNER_RESIDENCY_PRIORITY=0: off): render targets, depth and memory shaders write get a high residency priority"));
     }
     on
+}
+
+/// Dedicated VRAM of the selected hardware adapter, in bytes (0 if unknown or WARP).
+static ADAPTER_OWN_VRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether high residency priority is active: explicit `=1`/`=0` always wins;
+/// otherwise enabled automatically on cards with at most 8.5 GiB dedicated
+/// VRAM (4-8 GB class, e.g. RTX 3050 6 GB) when the host has more than 20 GiB
+/// of physical RAM (protecting render targets, depth and UAV buffers from WDDM
+/// paging without triggering the 16 GiB RAM crash documented above).
+fn residency_priority_auto(env: Option<&str>, own_vram: u64, total_ram: u64) -> bool {
+    const SMALL_VRAM_MAX: u64 = (8u64 << 30) + (512 << 20);
+    const SAFE_RAM_MIN: u64 = 20u64 << 30;
+    match env.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => own_vram > 0 && own_vram <= SMALL_VRAM_MAX && total_ram > SAFE_RAM_MIN,
+    }
 }
 
 /// The residency priority [`residency_priority_on`] gives a resource of
@@ -2421,6 +2450,7 @@ fn create() -> anyhow::Result<Host> {
                     .inspect_err(|e| tracing::warn!(adapter = %name, error = %e, "D3D12CreateDevice(selected adapter, FL 12_0, ID3D12Device) failed"))
                     .is_ok()
             {
+                ADAPTER_OWN_VRAM.store(own, Ordering::Relaxed);
                 tracing::info!(adapter = %name, own_memory_mb = own >> 20, "host device on the card the monitor is on, else the one with the most memory of its own (DARNER_ADAPTER names another)");
             }
             if device.is_none() {
@@ -2801,6 +2831,24 @@ mod tests {
         assert_eq!(super::residency_priority(D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_UNKNOWN), None);
         // The card's own memory named as a custom heap.
         assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
+    }
+
+    /// High residency priority enables automatically on 4-8 GB cards with >20 GB RAM,
+    /// stays off on 16 GB RAM PCs and large-VRAM cards, and respects explicit 0/1.
+    #[test]
+    fn residency_priority_auto_targets_small_vram_with_safe_ram() {
+        const GIB: u64 = 1 << 30;
+        // RTX 3050 6 GB with 32 GB RAM -> on; with 16 GB RAM -> off.
+        assert!(super::residency_priority_auto(None, 6 * GIB, 32 * GIB));
+        assert!(!super::residency_priority_auto(None, 6 * GIB, 16 * GIB));
+        // 8 GB card with 24 GB RAM -> on; 12 GB card -> off.
+        assert!(super::residency_priority_auto(None, 8 * GIB, 24 * GIB));
+        assert!(!super::residency_priority_auto(None, 12 * GIB, 32 * GIB));
+        // Unknown adapter VRAM (WARP / fallback) -> off.
+        assert!(!super::residency_priority_auto(None, 0, 32 * GIB));
+        // Explicit overrides always win.
+        assert!(!super::residency_priority_auto(Some("0"), 6 * GIB, 32 * GIB));
+        assert!(super::residency_priority_auto(Some("1"), 12 * GIB, 16 * GIB));
     }
 
     /// A list of ours is found by its name, with the debug layer's note or not.
@@ -3297,7 +3345,7 @@ fn lazy_prelude() -> bool {
 pub(crate) fn allocator_trim() -> Option<u64> {
     static S: OnceLock<Option<u64>> = OnceLock::new();
     *S.get_or_init(|| {
-        std::env::var_os("DARNER_ALLOCATOR_TRIM").is_some_and(|v| v == "1").then(|| {
+        std::env::var_os("DARNER_ALLOCATOR_TRIM").is_none_or(|v| v != "0").then(|| {
             std::env::var("DARNER_ALLOCATOR_TRIM_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
